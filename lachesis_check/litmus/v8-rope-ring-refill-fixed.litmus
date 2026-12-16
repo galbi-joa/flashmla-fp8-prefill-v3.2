@@ -1,0 +1,66 @@
+name v8 kernel RoPE ring: k_rope is filled by TMA (bar_k_rope_ready), read only by the QK-RoPE tcgen05.mma, released by tcgen05.commit (bar_qk_rope_done), then refilled -- fixed: the RoPE warp re-acquires the previous fill on bar_k_rope_ready first
+status PTX per Lachesis's FA4 edit E-reacquire (kernels/index.json, fa4-1cta): the commit releases the MMA's own operand read, not the producer's fill (S:7226-7244, S:7324-7365), so the two fills' weak async-proxy writes to the stage are unordered (S:7105-7119)
+note Mirrors fwd_v32_kernelv8.cu lines 1043-1053 (MMA thread: bar_k_rope_ready.wait, tcgen05_after_thread_sync, utcmma_ts reading k_rope, umma_arrive_noelect(bar_qk_rope_done)) and lines 1201-1234 (RoPE warp: bar_qk_rope_done.wait((k&1)^1), arrive_and_expect_tx(bar_k_rope_ready), tma_gather4 into k_rope). The RoPE warp never waits on bar_k_rope_ready itself.
+note Cuts: tile::gather4 (refused by Lachesis) written as a plain cp.async.bulk of 128 bytes; tcgen05.mma.ws as tcgen05.mma kind::f16 M=128 N=8 over a 128-byte operand (see litmus/proxies/tcgen05-mma-operand-generic-overwrite-*); one lane per warp. The second MMA's D(0,0) is 64.0 from the second fill (f16 2.0), 16.0 (0x41800000) if it still sees the first fill's bytes.
+expect forbidden
+program clean
+block 512
+decl .global .align 16 .u32 src1[32] = {0x3C003C00, 0x3C003C00, 0x3C003C00, 0x3C003C00, 0x3C003C00, 0x3C003C00, 0x3C003C00, 0x3C003C00, 0x3C003C00, 0x3C003C00, 0x3C003C00, 0x3C003C00, 0x3C003C00, 0x3C003C00, 0x3C003C00, 0x3C003C00, 0x3C003C00, 0x3C003C00, 0x3C003C00, 0x3C003C00, 0x3C003C00, 0x3C003C00, 0x3C003C00, 0x3C003C00, 0x3C003C00, 0x3C003C00, 0x3C003C00, 0x3C003C00, 0x3C003C00, 0x3C003C00, 0x3C003C00, 0x3C003C00};
+decl .global .align 16 .u32 src2[32] = {0x40004000, 0x40004000, 0x40004000, 0x40004000, 0x40004000, 0x40004000, 0x40004000, 0x40004000, 0x40004000, 0x40004000, 0x40004000, 0x40004000, 0x40004000, 0x40004000, 0x40004000, 0x40004000, 0x40004000, 0x40004000, 0x40004000, 0x40004000, 0x40004000, 0x40004000, 0x40004000, 0x40004000, 0x40004000, 0x40004000, 0x40004000, 0x40004000, 0x40004000, 0x40004000, 0x40004000, 0x40004000};
+decl .global .u32 out = 7;
+local .shared .align 1024 .b8 stage[128];
+local .shared .align 8 .b64 full;
+local .shared .align 8 .b64 empty;
+local .shared .align 8 .b64 done;
+local .shared .align 4 .b32 taddr;
+thread 0 384
+  mbarrier.init.shared::cta.b64 [full], 1;
+  mbarrier.init.shared::cta.b64 [empty], 1;
+  mbarrier.init.shared::cta.b64 [done], 1;
+  fence.mbarrier_init.release.cluster;
+  tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [taddr], 32;
+  tcgen05.fence::before_thread_sync;
+  barrier.sync 0;
+  tcgen05.fence::after_thread_sync;
+  ld.shared.u32 %r0, [taddr];
+  mov.u32 %r30, stage;
+  shr.u32 %r30, %r30, 4;
+  cvt.u64.u32 %rd1, %r30;
+  or.b64 %rd1, %rd1, 0x400000000000;
+  mov.b32 %r1, 0x08020010;
+  setp.ne.u32 %p0, 0, 0;
+  LF0:
+  mbarrier.try_wait.parity.shared::cta.b64 %p1, [full], 0;
+  @!%p1 bra LF0;
+  tcgen05.fence::after_thread_sync;
+  tcgen05.mma.cta_group::1.kind::f16 [%r0], %rd1, %rd1, %r1, %p0;
+  tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [empty];
+  LF1:
+  mbarrier.try_wait.parity.shared::cta.b64 %p1, [full], 1;
+  @!%p1 bra LF1;
+  tcgen05.fence::after_thread_sync;
+  tcgen05.mma.cta_group::1.kind::f16 [%r0], %rd1, %rd1, %r1, %p0;
+  tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [done];
+  LD:
+  mbarrier.try_wait.parity.shared::cta.b64 %p2, [done], 0;
+  @!%p2 bra LD;
+  tcgen05.fence::after_thread_sync;
+  tcgen05.ld.sync.aligned.32x32b.x1.b32 {%r4}, [%r0];
+  tcgen05.wait::ld.sync.aligned;
+  st.global.u32 [out], %r4;
+  tcgen05.dealloc.cta_group::1.sync.aligned.b32 %r0, 32;
+  tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;
+thread 0 480
+  barrier.sync 0;
+  mbarrier.arrive.expect_tx.shared::cta.b64 %rd0, [full], 128;
+  cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [stage], [src1], 128, [full];
+  RQ:
+  mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p3, [full], 0;
+  @!%p3 bra RQ;
+  LE:
+  mbarrier.try_wait.parity.shared::cta.b64 %p1, [empty], 0;
+  @!%p1 bra LE;
+  mbarrier.arrive.expect_tx.shared::cta.b64 %rd0, [full], 128;
+  cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [stage], [src2], 128, [full];
+final out = 0x41800000
+values 0

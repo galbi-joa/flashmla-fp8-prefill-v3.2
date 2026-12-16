@@ -1,0 +1,39 @@
+name v8 kernel coordinate ring: metadata warp publishes tma_coord[slot] via mbarrier, raw and RoPE warps read it and bar.arrive on COORD_FREE, metadata warp bar.sync's before overwriting the slot
+status PTX (bar.arrive orders prior accesses before the barrier completion, S:26xxx; mbarrier arrive release / try_wait acquire)
+note Mirrors fwd_v32_kernelv8.cu publish_tma_coords (lines 390-403), issue_raw_tile (lines 445-484) and the RoPE loop (lines 1207-1247): NamedBarrier::arrive_and_wait(96, COORD_FREE_BASE+slot) = bar.sync 11, 96 by the metadata warp, NamedBarrier::arrive(96, ...) = bar.arrive 11, 96 by the raw and RoPE warps. One lane per warp. Outcome: the raw warp's read of the first coordinate returns the second publication's value (stale WAR).
+expect forbidden
+program clean
+block 512
+local .shared .align 8 .b64 ready;
+local .shared .align 4 .b32 coord;
+thread 0 416
+  mbarrier.init.shared::cta.b64 [ready], 1;
+  fence.mbarrier_init.release.cluster;
+  barrier.sync 0;
+  mov.u32 %r1, 11;
+  st.shared.u32 [coord], %r1;
+  fence.proxy.async.shared::cta;
+  mbarrier.arrive.shared::cta.b64 %rd0, [ready];
+  bar.sync 11, 96;
+  mov.u32 %r2, 22;
+  st.shared.u32 [coord], %r2;
+thread 0 448
+  barrier.sync 0;
+  LR:
+  mbarrier.try_wait.parity.shared::cta.b64 %p1, [ready], 0;
+  @!%p1 bra LR;
+  tcgen05.fence::after_thread_sync;
+  ld.shared.u32 %r3, [coord];
+  bar.warp.sync 0xffffffff;
+  bar.arrive 11, 96;
+thread 0 480
+  barrier.sync 0;
+  LP:
+  mbarrier.try_wait.parity.shared::cta.b64 %p1, [ready], 0;
+  @!%p1 bra LP;
+  tcgen05.fence::after_thread_sync;
+  ld.shared.u32 %r3, [coord];
+  bar.warp.sync 0xffffffff;
+  bar.arrive 11, 96;
+reads 1 _ 22
+values 0 11 22

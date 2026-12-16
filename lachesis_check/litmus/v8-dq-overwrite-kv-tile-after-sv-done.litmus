@@ -1,0 +1,60 @@
+name v8 kernel: dequant warp overwrites the K/V tile an earlier tcgen05.mma read, after waiting on its commit, with no fence.proxy.async (as shipped)
+status PTX (S:41415-41421 tcgen05.mma shared reads go through the async proxy; S:7343-7356 proxy-preserved causality; S:7116-7119 data race)
+note Mirrors flashmla-fp8-prefill-v3.2 fwd_v32_kernelv8.cu: the MMA warp (warp 12, thread 384) issues an MMA whose B operand is a k_nope[slot] tile and commits it to bar_sv_done[slot]; a dequant warp (WG1, thread 128) waits on bar_sv_done[slot] (try_wait.parity, default .acquire.cta), runs tcgen05.fence::after_thread_sync (kernel line 871) and then overwrites the tile with generic st.weak.shared::cta.b128 (kernel line 940). WG0's writes to the S buffer after waiting on bar_sv_done (kernel lines 691-699) have the same shape.
+note Cuts: tcgen05.mma.ws (refused by Lachesis) is written as tcgen05.mma kind::f16 M=128 N=8 with the descriptor aliasing every core matrix onto the 128-byte operand, as in litmus/proxies/tcgen05-mma-operand-generic-overwrite-after-commit-wait-*.litmus; one lane per warp; the b128 store is cut to one 32-bit word. D(0,0) = 16.0 from the original operand, 28.0 (0x41E00000) if the MMA reads the overwrite.
+note As shipped: no fence.proxy.async between the wait and the generic overwrite.
+expect bad
+block 416
+decl .global .u32 out = 7;
+local .shared .align 1024 .b8 matrix[128];
+local .shared .align 8 .b64 bar;
+local .shared .align 4 .b32 taddr;
+thread 0 384
+  mbarrier.init.shared::cta.b64 [bar], 1;
+  fence.mbarrier_init.release.cluster;
+  mov.u32 %r10, 0x3C003C00;
+  st.shared.v4.u32 [matrix+0], {%r10, %r10, %r10, %r10};
+  st.shared.v4.u32 [matrix+16], {%r10, %r10, %r10, %r10};
+  st.shared.v4.u32 [matrix+32], {%r10, %r10, %r10, %r10};
+  st.shared.v4.u32 [matrix+48], {%r10, %r10, %r10, %r10};
+  st.shared.v4.u32 [matrix+64], {%r10, %r10, %r10, %r10};
+  st.shared.v4.u32 [matrix+80], {%r10, %r10, %r10, %r10};
+  st.shared.v4.u32 [matrix+96], {%r10, %r10, %r10, %r10};
+  st.shared.v4.u32 [matrix+112], {%r10, %r10, %r10, %r10};
+  fence.proxy.async.shared::cta;
+  tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [taddr], 32;
+  tcgen05.fence::before_thread_sync;
+  barrier.sync 0;
+  tcgen05.fence::after_thread_sync;
+  ld.shared.u32 %r0, [taddr];
+  mov.u32 %r30, matrix;
+  shr.u32 %r30, %r30, 4;
+  cvt.u64.u32 %rd1, %r30;
+  or.b64 %rd1, %rd1, 0x400000000000;
+  mov.b32 %r1, 0x08020010;
+  setp.ne.u32 %p0, 0, 0;
+  tcgen05.mma.cta_group::1.kind::f16 [%r0], %rd1, %rd1, %r1, %p0;
+  tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [bar];
+  LW:
+  mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p1, [bar], 0;
+  @!%p1 bra LW;
+  tcgen05.fence::after_thread_sync;
+  tcgen05.ld.sync.aligned.32x32b.x1.b32 {%r4}, [%r0];
+  tcgen05.wait::ld.sync.aligned;
+  st.global.u32 [out], %r4;
+  tcgen05.fence::before_thread_sync;
+  barrier.sync 0;
+  tcgen05.fence::after_thread_sync;
+  tcgen05.dealloc.cta_group::1.sync.aligned.b32 %r0, 32;
+  tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;
+thread 0 128
+  barrier.sync 0;
+  LV:
+  mbarrier.try_wait.parity.shared::cta.b64 %p1, [bar], 0;
+  @!%p1 bra LV;
+  tcgen05.fence::after_thread_sync;
+  mov.u32 %r11, 0x40004000;
+  st.shared.u32 [matrix], %r11;
+  barrier.sync 0;
+final out = 0x41E00000
+values 0

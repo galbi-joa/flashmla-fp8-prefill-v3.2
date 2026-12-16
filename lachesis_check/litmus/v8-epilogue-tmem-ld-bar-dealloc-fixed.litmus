@@ -1,0 +1,39 @@
+name v8 kernel epilogue: WG0 warps load O with tcgen05.ld + wait::ld, meet at named barrier WG0_SYNC (bar.sync 8), and warp 0 then runs tcgen05.dealloc (fixed: tcgen05 fences on both sides)
+status PTX names tcgen05.fence::before_thread_sync / after_thread_sync around thread-sync for cross-thread tcgen05 ordering (S:41255-41265, S:45044-45062); twin of litmus/tcgen05/ld-wait-ld-bar-sync-dealloc-no-tcgen05-fence.litmus (expect unseen there)
+note Mirrors fwd_v32_kernelv8.cu lines 785-828: every WG0 warp runs tmem_ld_32dp32bNx + fence_view_async_tmem_load (tcgen05.wait::ld), st.shared of its O rows, fence.proxy.async, NamedBarrier::arrive_and_wait(128, WG0_SYNC) = bar.sync 8, 128; after the last chunk warp 0 calls Allocator1Sm().free(0, 512) = tcgen05.dealloc. The kernel's PTX has no tcgen05.fence::before_thread_sync after the last wait::ld and no tcgen05.fence::after_thread_sync before the dealloc.
+note Cuts: reader in warp 4 (same TMEM lane quarter as warp 0) standing for WG0 warps 1-3; two listed warps so the named barrier counts 64; warp 0 reallocates and poisons after the dealloc, as the twin does, so that a load reordered past the dealloc would show 512.
+expect forbidden
+program clean
+block 160
+decl .global .u32 out;
+local .shared .align 4 .b32 slot;
+local .shared .align 4 .b32 slot2;
+thread 0 0
+  mov.u32 %r3, 0;
+  tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [slot], 512;
+  tcgen05.fence::after_thread_sync;
+  ld.shared.u32 %r0, [slot];
+  tcgen05.st.sync.aligned.32x32b.x1.b32 [%r0], {%r3};
+  tcgen05.wait::st.sync.aligned;
+  tcgen05.fence::before_thread_sync;
+  barrier.sync 0;
+  bar.sync 8, 64;
+  tcgen05.fence::after_thread_sync;
+  tcgen05.dealloc.cta_group::1.sync.aligned.b32 %r0, 512;
+  tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [slot2], 512;
+  tcgen05.fence::after_thread_sync;
+  ld.shared.u32 %r6, [slot2];
+  mov.u32 %r7, 512;
+  tcgen05.st.sync.aligned.32x32b.x1.b32 [%r6], {%r7};
+  tcgen05.wait::st.sync.aligned;
+  tcgen05.dealloc.cta_group::1.sync.aligned.b32 %r6, 512;
+thread 0 128
+  barrier.sync 0;
+  tcgen05.fence::after_thread_sync;
+  ld.shared.u32 %r0, [slot];
+  tcgen05.ld.sync.aligned.32x32b.x1.b32 {%r4}, [%r0];
+  tcgen05.wait::ld.sync.aligned;
+  st.global.u32 [out], %r4;
+  tcgen05.fence::before_thread_sync;
+  bar.sync 8, 64;
+final out = 512
